@@ -41,6 +41,26 @@
     return r.chains && r.chains.length ? r.chains.join(', ') : 'an unnamed chain';
   }
 
+  // The row's risk reading, recomputed here from the same constants the model used: a book on
+  // one chain, and a seven-day move past the extreme bounds, each take a stated haircut.
+  function riskOf(row) {
+    var m = DATA.model, flags = [];
+    if ((row.chains || []).length <= 1) flags.push('single-chain');
+    if (row.change_7d !== null && row.change_7d !== undefined && (row.change_7d > m.risk_extreme_7d_high || row.change_7d < m.risk_extreme_7d_low)) flags.push('extreme-7d');
+    var keep = 1;
+    if (flags.indexOf('single-chain') >= 0) keep *= 1 - m.risk_single_chain_haircut;
+    if (flags.indexOf('extreme-7d') >= 0) keep *= 1 - m.risk_extreme_7d_haircut;
+    return { flags: flags, keep: keep };
+  }
+  function riskLabel(flag) {
+    return flag === 'single-chain' ? '1 chain' : flag === 'extreme-7d' ? '7d spike' : flag;
+  }
+  function riskCell(r) {
+    var flags = (r.model && r.model.risk_flags) || [];
+    if (!flags.length) return '<span class="risk-none">\u2014</span>';
+    return flags.map(function (f) { return '<span class="risk-chip">' + esc(riskLabel(f)) + '</span>'; }).join(' ');
+  }
+
   // The model, recomputed in the page from the row's own figures: the detail view shows this
   // number next to the one board.json carries, so a stale page would be visible at a glance.
   function recompute(row) {
@@ -50,7 +70,7 @@
     var breadth = 1 + Math.min(Math.max((row.chains || []).length - 1, 0), m.breadth_max_extra_chains) * m.breadth_per_chain;
     var age = row.age_days === null || row.age_days === undefined ? m.unknown_age_days : row.age_days;
     var maturity = m.maturity_floor + (Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days) * m.maturity_range;
-    return Math.max(1, Math.round(row.tvl_usd * row.model.category_multiple * momentum * breadth * maturity));
+    return Math.max(1, Math.round(row.tvl_usd * row.model.category_multiple * momentum * breadth * maturity * riskOf(row).keep));
   }
 
   function readHash() {
@@ -89,6 +109,7 @@
     return list.slice().sort(function (a, b) {
       var av, bv;
       if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
+      else if (key === 'rank') { av = a.rank; bv = b.rank; }
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
@@ -169,11 +190,12 @@
         '<td class="num">' + fmtAge(r.age_days) + '</td>' +
         '<td><span class="score"><span class="score-track"><span class="score-fill" style="display:block;width:' + r.radar_score + '%"></span></span><span class="num">' + r.radar_score + '</span></span></td>' +
         '<td class="num">' + fmtUsd(r.implied_value_usd) + '</td>' +
+        '<td>' + riskCell(r) + '</td>' +
         '<td><span class="badge' + (r.tier === 'early' ? ' early' : '') + '">' + r.tier + '</span></td></tr>';
     }).join('');
     return '<section class="panel"><div class="table-wrap"><table>' +
       '<caption>Pre-token protocols ranked by implied value under the ' + esc(DATA.model_version) + ' model. Select a row for the full breakdown and its farm plan.</caption>' +
-      '<thead><tr>' + sortTh('implied', 'Rank') + sortTh('name', 'Protocol') + sortTh('tvl', 'TVL') + sortTh('growth', '7d') + sortTh('age', 'Age tokenless') + sortTh('score', 'Radar score') + sortTh('implied', 'Implied value') + '<th scope="col">Tier</th></tr></thead>' +
+      '<thead><tr>' + sortTh('rank', 'Rank') + sortTh('name', 'Protocol') + sortTh('tvl', 'TVL') + sortTh('growth', '7d') + sortTh('age', 'Age tokenless') + sortTh('score', 'Radar score') + sortTh('implied', 'Implied value') + '<th scope="col">Risk</th><th scope="col">Tier</th></tr></thead>' +
       '<tbody>' + body + '</tbody></table></div></section>';
   }
 
@@ -196,12 +218,15 @@
     var m = DATA.model;
     return '<section class="panel"><h2>The ' + esc(DATA.model_version) + ' model, in the open</h2>' +
       '<p class="sub">One function scores every row from the snapshot\u2019s own figures. No protocol name is read by the code; refresh the snapshot and the same function scores protocols that do not exist yet.</p>' +
-      '<div class="formula">implied = round( tvl_usd \u00d7 category_multiple \u00d7 (1 + clamp(change_7d, ' + m.momentum_floor + ', ' + m.momentum_cap + ') / 100 \u00d7 ' + m.momentum_weight + ') \u00d7 (1 + ' + m.breadth_per_chain + ' \u00d7 extra_chains) \u00d7 (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' \u00d7 ' + m.maturity_range + ') )</div>' +
+      '<div class="formula">implied = round( tvl_usd \u00d7 category_multiple \u00d7 (1 + clamp(change_7d, ' + m.momentum_floor + ', ' + m.momentum_cap + ') / 100 \u00d7 ' + m.momentum_weight + ') \u00d7 (1 + ' + m.breadth_per_chain + ' \u00d7 extra_chains) \u00d7 (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' \u00d7 ' + m.maturity_range + ') \u00d7 (1 \u2212 risk_haircut) )</div>' +
       '<div class="model-notes">' +
       '<p><b>Category multiple.</b> What a launched token in the protocol\u2019s line of work tends to be worth against the TVL behind it: derivatives and DEXs high, stablecoin and yield plumbing low, an unmatched category ' + m.default_category_multiple + '.</p>' +
       '<p><b>Momentum.</b> The seven-day TVL change tilts the value, clamped so one wild week cannot mint a ranking; an unreported change is neutral and the row says so.</p>' +
       '<p><b>Breadth.</b> Each extra chain beyond the first adds ' + (m.breadth_per_chain * 100) + '% up to ' + m.breadth_max_extra_chains + ' chains: TVL spread across networks is harder to fake.</p>' +
       '<p><b>Maturity.</b> Age is the days since DefiLlama first tracked the protocol — the best record of how long it has run with no token. It saturates at ' + m.maturity_days + ' days; an unknown age counts as ' + m.unknown_age_days + ' days.</p>' +
+      '<p><b>Risk.</b> Two flags take a stated haircut off the value: a book on a single chain (' + (m.risk_single_chain_haircut * 100).toFixed(0) + '%) and a seven-day move past +' + m.risk_extreme_7d_high + '% or below ' + m.risk_extreme_7d_low + '% (' + (m.risk_extreme_7d_haircut * 100).toFixed(0) + '%). The two multiply, so the most a row can lose is ' + ((1 - (1 - m.risk_single_chain_haircut) * (1 - m.risk_extreme_7d_haircut)) * 100).toFixed(1) + '%. The board carries a Risk column and the detail view shows the haircut beside the value it cut.</p>' +
+      '<p><b>Early exclusions.</b> The watchlist is the floor and is never cut, but an early candidate that is a liquid-staking, restaking or bridge product, or a wrapped or staked asset, is another protocol\u2019s token in a new wrapper — not a launch waiting to happen — so it is left out. Empty or "-" token fields count as no token, the same as null.</p>' +
+      '<p><b>Funnel.</b> ' + DATA.funnel.snapshot_protocols + ' protocols in the snapshot narrow to ' + DATA.funnel.pre_token + ' that record no token, ' + DATA.funnel.rankable + ' rankable once exchanges and versioned pools are set aside, and an early pool of ' + DATA.funnel.early_pool + ' below the floor — of which ' + DATA.funnel.early_excluded + ' wrapped, staked or bridged products are left out — leaving ' + DATA.funnel.early_chosen + ' early rows beside the ' + DATA.funnel.watchlist + ' watchlist rows: ' + DATA.funnel.board + ' rows on the board, ' + DATA.funnel.live + ' live-token protocols set aside.</p>' +
       '<p><b>Coverage.</b> The board holds every one of the ' + DATA.watchlist_size + ' watchlist protocols and ' + DATA.early_size + ' early rows below the floor, ' + DATA.board_size + ' rows in all. The detail view of any row recomputes its implied value in this page and shows it beside the board\u2019s figure.</p>' +
       '</div></section>';
   }
@@ -235,6 +260,7 @@
       '<div><span>Age tokenless</span><b>' + fmtAge(row.age_days) + '</b></div>' +
       '<div><span>Chains</span><b>' + (row.chains ? row.chains.length : 0) + '</b></div>' +
       '<div><span>Radar score</span><b>' + row.radar_score + ' / 100</b></div>' +
+      '<div><span>Risk</span><b>' + (row.model.risk_flags.length ? row.model.risk_flags.map(riskLabel).join(' \u00b7 ') : 'none') + '</b></div>' +
       '</div></section>' +
       '<section><h3>How the model values it</h3><table class="mult">' +
       '<tr><td>TVL</td><td class="num">' + fmtUsd(row.tvl_usd) + '</td></tr>' +
@@ -242,6 +268,8 @@
       '<tr><td>Momentum multiplier</td><td class="num">\u00d7 ' + row.model.momentum_multiplier + '</td></tr>' +
       '<tr><td>Breadth multiplier</td><td class="num">\u00d7 ' + row.model.breadth_multiplier + '</td></tr>' +
       '<tr><td>Maturity multiplier</td><td class="num">\u00d7 ' + row.model.maturity_multiplier + '</td></tr>' +
+      '<tr><td>Implied before risk haircut</td><td class="num">' + fmtUsd(row.model.implied_before_haircut) + '</td></tr>' +
+      '<tr><td>Risk haircut' + (row.model.risk_flags.length ? ' (' + row.model.risk_flags.map(riskLabel).join(', ') + ')' : ' (no flags)') + '</td><td class="num">' + (row.model.risk_haircut > 0 ? '\u2212' + (row.model.risk_haircut * 100).toFixed(1).replace(/\.0$/, '') + '%' : 'none') + '</td></tr>' +
       '<tr><td><b>Implied value</b></td><td class="num"><b>' + fmtUsd(row.implied_value_usd) + '</b></td></tr></table>' +
       '<p class="sub">This page recomputes the row as ' + fmtUsd(again) + (again === row.implied_value_usd ? ' — the same figure the board carries.' : ' — which differs from the board, so the data would be stale.') + ' An implied value is a model\u2019s claim about a launch that may never happen, not a price.</p></section>' +
       '<section><h3>Farm plan</h3><ol class="steps">' + row.farm_steps.map(stepHtml).join('') + '</ol></section>';

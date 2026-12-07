@@ -19,6 +19,13 @@
 // No protocol name is read anywhere in this file: categories, chains, TVL, growth and listing age
 // are the only inputs, so the same code scores a protocol that does not exist yet the day the
 // snapshot is refreshed. A record says a protocol records no token; it never proves it has none.
+//
+// The early radar is pickier than the watchlist: the watchlist is the kit's floor and stays
+// whole, but an early candidate that is a liquid-staking, restaking or bridge product, or a
+// wrapped or staked asset, is another protocol's token in a new wrapper, not a protocol waiting
+// on a launch of its own, so it is left out. And every row carries a risk reading: a book on a
+// single chain, and a seven-day move past the extreme bounds, each take a stated haircut off the
+// implied value, so a concentrated or spiky row cannot outrank a steadier one on headline TVL.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -55,6 +62,10 @@ export interface ModelConstants {
   maturity_days: number;
   unknown_age_days: number;
   default_category_multiple: number;
+  risk_single_chain_haircut: number;
+  risk_extreme_7d_haircut: number;
+  risk_extreme_7d_high: number;
+  risk_extreme_7d_low: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -68,6 +79,10 @@ export const MODEL: ModelConstants = {
   maturity_days: 1460,
   unknown_age_days: 330,
   default_category_multiple: 0.6,
+  risk_single_chain_haircut: 0.1,
+  risk_extreme_7d_haircut: 0.15,
+  risk_extreme_7d_high: 100,
+  risk_extreme_7d_low: -50,
 };
 
 /** The model's version label: the dashboard and the board both name it. */
@@ -148,6 +163,9 @@ export interface BoardRow {
     breadth_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
+    risk_flags: string[];
+    risk_haircut: number;
+    implied_before_haircut: number;
   };
   farm_steps: string[];
 }
@@ -169,6 +187,19 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** The filtering funnel: how the snapshot narrows to the board, for the dashboard's Model tab. */
+export interface Funnel {
+  snapshot_protocols: number;
+  pre_token: number;
+  rankable: number;
+  early_pool: number;
+  early_excluded: number;
+  early_chosen: number;
+  watchlist: number;
+  board: number;
+  live: number;
+}
+
 /** Everything the dashboard needs. */
 export interface RadarData {
   as_of: string;
@@ -181,6 +212,7 @@ export interface RadarData {
   early_size: number;
   live_size: number;
   median_implied_usd: number;
+  funnel: Funnel;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -199,6 +231,18 @@ function finite(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+/**
+ * A token field with DefiLlama's placeholders normalised away: an empty string or a bare "-"
+ * records no token, the same as null, so a row is never kept off the pre-token board by a
+ * placeholder. (The sealed snapshot already writes "-" as null; this is the rule stated once,
+ * so a refreshed snapshot with the placeholder written out still parses the same way.)
+ */
+function tokenField(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const t = value.trim();
+  return t === '' || t === '-' ? null : t;
+}
+
 /** Whole days from `listedAt` to the snapshot's `asOf`, clamped at zero; null when unknown. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
@@ -215,6 +259,9 @@ export function impliedValue(
   model: ModelConstants,
 ): {
   implied: number;
+  impliedBeforeHaircut: number;
+  riskFlags: string[];
+  riskHaircut: number;
   categoryMultiple: number;
   categoryMatched: string;
   momentumPct: number | null;
@@ -243,9 +290,27 @@ export function impliedValue(
     model.maturity_floor +
     (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
 
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * cat.multiple * momentumMult * breadthMult * maturityMult));
+  // Risk: a book on a single chain is one network's shock away from nothing, and a seven-day
+  // move past +100% or below -50% is a spike the momentum clamp already distrusts. Each flag
+  // takes a stated haircut off the value; the two multiply, so the most a row can lose is
+  // 1 - 0.90 x 0.85 = 23.5%.
+  const riskFlags: string[] = [];
+  if (protocol.chains.length <= 1) riskFlags.push('single-chain');
+  if (momentumPct !== null && (momentumPct > model.risk_extreme_7d_high || momentumPct < model.risk_extreme_7d_low)) {
+    riskFlags.push('extreme-7d');
+  }
+  let keep = 1;
+  if (riskFlags.includes('single-chain')) keep *= 1 - model.risk_single_chain_haircut;
+  if (riskFlags.includes('extreme-7d')) keep *= 1 - model.risk_extreme_7d_haircut;
+  const riskHaircut = Math.round((1 - keep) * 1e4) / 1e4;
+
+  const impliedBeforeHaircut = Math.max(1, Math.round(protocol.tvl_usd * cat.multiple * momentumMult * breadthMult * maturityMult));
+  const implied = Math.max(1, Math.round(impliedBeforeHaircut * keep));
   return {
     implied,
+    impliedBeforeHaircut,
+    riskFlags,
+    riskHaircut,
     categoryMultiple: cat.multiple,
     categoryMatched: cat.matched,
     momentumPct,
@@ -269,6 +334,34 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
 }
 
+/**
+ * The kit's watchlist rule, applied to the early radar only: a liquid-staking, restaking or
+ * bridge product, or a wrapped or staked asset, is another protocol's token in a new wrapper,
+ * not a protocol waiting on a launch of its own. The watchlist itself is the kit's floor and is
+ * never cut by this rule — three of its rows (b14g, reti-pooling, saturn) match these words and
+ * stay on the board. `parentProtocol` is not one of the snapshot's ten fields, so the rule reads
+ * the category and the name, the two fields the snapshot carries.
+ */
+const EARLY_EXCLUDED_CATEGORIES: ReadonlySet<string> = new Set([
+  'bridge',
+  'canonical bridge',
+  'cross chain bridge',
+  'liquid staking',
+  'liquid restaking',
+  'restaked btc',
+  'restaking',
+  'staking pool',
+  'stablecoin wrapper',
+]);
+/** Whole words in a name that mark a wrapped, staked, bridged or LST/LRT product. */
+const EARLY_EXCLUDED_NAME_WORD = /\b(wrapp\w*|stak\w*|bridges?|restak\w*|lst\w*|lrt\w*)\b/;
+
+/** Whether an early candidate is one of those wrapped, staked or bridged products. */
+export function isExcludedEarly(p: SnapshotProtocol): boolean {
+  if (EARLY_EXCLUDED_CATEGORIES.has((p.category ?? '').toLowerCase())) return true;
+  return EARLY_EXCLUDED_NAME_WORD.test(p.name.toLowerCase());
+}
+
 function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
@@ -288,7 +381,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   // so a smaller protocol with momentum and reach can outrank a larger stagnant one — that
   // reordering is the radar's whole claim.
   const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
+    .filter((p) => !chosen.has(p.slug) && isRankable(p) && !isExcludedEarly(p) && p.tvl_usd < snapshot.floor_usd)
     .map((p) => ({ p, v: impliedValue(p, snapshot.as_of, model) }))
     .sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0))
     .slice(0, EARLY_ROWS);
@@ -324,6 +417,9 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       breadth_multiplier: round4(s.v.breadthMult),
       maturity_multiplier: round4(s.v.maturityMult),
       age_days: s.v.age,
+      risk_flags: s.v.riskFlags,
+      risk_haircut: s.v.riskHaircut,
+      implied_before_haircut: s.v.impliedBeforeHaircut,
     },
     farm_steps: farmSteps(s.p, s.v.age).map(stepText),
   }));
@@ -460,7 +556,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
     .filter((p) => !isPreToken(p) && p.category !== 'CEX')
-    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd)
+    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, LIVE_ROWS)
     .map((p) => ({
       slug: p.slug,
@@ -480,6 +576,19 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const early = board.filter((r) => r.tier === 'early').length;
   const impliedSorted = board.map((r) => r.implied_value_usd).sort((a, b) => a - b);
   const median = impliedSorted.length > 0 ? impliedSorted[Math.floor(impliedSorted.length / 2)]! : 0;
+  const watch = new Set(snapshot.watchlist);
+  const earlyPool = snapshot.protocols.filter((p) => !watch.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd);
+  const funnel: Funnel = {
+    snapshot_protocols: snapshot.protocols.length,
+    pre_token: snapshot.protocols.filter(isPreToken).length,
+    rankable: snapshot.protocols.filter(isRankable).length,
+    early_pool: earlyPool.length,
+    early_excluded: earlyPool.filter(isExcludedEarly).length,
+    early_chosen: early,
+    watchlist: snapshot.watchlist.length,
+    board: board.length,
+    live: live.length,
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -491,6 +600,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     early_size: early,
     live_size: live.length,
     median_implied_usd: median,
+    funnel,
     rows: board,
     live,
   };
@@ -527,8 +637,8 @@ export function parseSnapshot(text: string): Snapshot {
       change_7d: typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null,
       mcap_usd: typeof p.mcap_usd === 'number' && Number.isFinite(p.mcap_usd) ? p.mcap_usd : null,
       listed_at: typeof p.listed_at === 'string' ? p.listed_at : null,
-      gecko_id: typeof p.gecko_id === 'string' ? p.gecko_id : null,
-      symbol: typeof p.symbol === 'string' ? p.symbol : null,
+      gecko_id: tokenField(p.gecko_id),
+      symbol: tokenField(p.symbol),
     };
   });
   return {
